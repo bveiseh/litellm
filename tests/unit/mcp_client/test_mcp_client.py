@@ -6963,3 +6963,27 @@ async def test_listing_closing_session_rejects_new_page_until_delete_returns(mon
     tracker.pause_expiration(key)
     assert tracker.is_active(key)
     tracker.release_active(key)
+
+
+@pytest.mark.asyncio
+async def test_listing_cancelled_hold_releases_token_and_covers_listing_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mcp_client_module, "MCP_TOOL_LISTING_TIMEOUT", 60.0)
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    lease: Final = AsyncMock()
+    lease.hold_active.side_effect = asyncio.CancelledError
+    client: Final = MCPClient(server_url=url, timeout=10.0)
+    session: Final = ToolListingSession("sid", lease_coordinator=lease)
+    async with httpx2.AsyncClient() as http_client:
+        with pytest.raises(asyncio.CancelledError):
+            await client._pause_listing_session_expiration(http_client, session)
+        token: Final = lease.hold_active.await_args.args[2]
+        lease.hold_active.assert_awaited_once_with(url, "sid", token, 65.0)
+        session.stop_retaining(preserve_reattaching=True)
+        await client._finalize_listing_session(http_client, session)
+    lease.release_active.assert_awaited_once_with(url, "sid", token, session.ttl_seconds)
+    assert not tracker.is_active((url, "sid"))
+    tracker.discard((url, "sid"))

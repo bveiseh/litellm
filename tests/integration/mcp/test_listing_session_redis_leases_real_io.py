@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 from typing import Final
 
@@ -32,10 +33,11 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
         with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
             ttl_with_both: Final = int(raw.ttl(lease_key))
             assert ttl_with_both >= 30
+            raw.zadd(lease_key, {"idle": time.time() + 600.0})
 
         # Releasing the shorter hold keeps the longer hold and its TTL intact.
         await coordinator.release_active(server_url, session_id, "tok-b", 1.0)
-        assert await coordinator.remaining_hold_seconds(server_url, session_id) > 25.0
+        assert 25.0 < await coordinator.remaining_hold_seconds(server_url, session_id) <= 30.0
 
         # Releasing the last active hold with positive idle_seconds retains idle lease + TTL.
         await coordinator.release_active(server_url, session_id, "tok-a", 15.0)
@@ -54,6 +56,8 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
             assert raw.exists(ephemeral_key) == 0
 
         await coordinator.release_active(server_url, abandoned_session, "tok-abandoned", 600.0)
+        with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
+            assert raw.zscore(abandoned_key, "idle") is not None
         await coordinator.shorten_idle(server_url, abandoned_session, "tok-abandoned", 20.0)
         assert 15.0 < await coordinator.remaining_hold_seconds(server_url, abandoned_session) <= 20.0
         with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
@@ -65,6 +69,13 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
         assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) == 0.0
         with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
             assert raw.exists(abandoned_key) == 0
+
+        await coordinator.hold_active(server_url, abandoned_session, "slow", 35.0)
+        await coordinator.hold_active(server_url, abandoned_session, "retry", 35.0)
+        await coordinator.release_active(server_url, abandoned_session, "retry", 600.0)
+        await coordinator.release_active(server_url, abandoned_session, "slow", 600.0)
+        await coordinator.shorten_idle(server_url, abandoned_session, "slow", 1.0)
+        assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) > 590.0
 
         # Closed markers: non-positive TTL is a no-op; positive TTL persists and filters.
         assert await coordinator.filter_closed(()) == frozenset()

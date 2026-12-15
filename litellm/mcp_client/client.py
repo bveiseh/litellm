@@ -381,7 +381,8 @@ class _ToolListingSessionTracker:
         self._max_per_owner, self._max_total = max_per_owner, max_total
         self._entries: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: bounded LRU registry
         self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: over-cap deferred cleanups
-        self._closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
+        self.overlapping: Final[set[_SessionKey]] = set()  # mutable-ok: concurrent continuations share one deadline
+        self.closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
         self._active_counts: Final[dict[_SessionKey, int]] = {}  # mutable-ok: tracks in-flight local continuations
         self._pending_cleanups: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks deferred DELETE tasks
 
@@ -436,23 +437,22 @@ class _ToolListingSessionTracker:
             self._arm(session_key, entry, delay)
         return True
 
-    def is_closing(self, key: _SessionKey) -> bool:
-        return key in self._closing
-
     async def delete_if_idle(
         self, key: _SessionKey, delete: Callable[[], Awaitable[httpx2.Response]]
     ) -> httpx2.Response | None:
-        if self.is_retained_or_active(key) or self.is_closing(key):
+        if self.is_retained_or_active(key) or key in self.closing:
             return None
-        self._closing.add(key)
+        self.closing.add(key)
         try:
             return await delete()
         finally:
-            self._closing.discard(key)
+            self.closing.discard(key)
 
     def pause_expiration(self, session_key: _SessionKey) -> None:
-        if self.is_closing(session_key):
+        if session_key in self.closing:
             raise MCPError(code=-32602, message="Upstream session is closing; start a fresh listing")
+        if self.is_active(session_key):
+            self.overlapping.add(session_key)
         self._active_counts[session_key] = self._active_counts.get(session_key, 0) + 1
         loop: Final = self._active_loop()
         for store in (self._entries, self._deferred):
@@ -466,6 +466,7 @@ class _ToolListingSessionTracker:
             self._active_counts[session_key] = remaining
             return
         self._active_counts.pop(session_key, None)
+        self.overlapping.discard(session_key)
         for is_deferred, store in ((False, self._entries), (True, self._deferred)):
             if (existing := store.get(session_key)) is None or existing.pending_delay is None:
                 continue
@@ -1440,10 +1441,13 @@ class MCPClient:
                     self.server_url,
                     listing_session.session_id,
                     token,
-                    max(self.timeout, listing_session.final_page_retry_window_seconds) + 5.0,
+                    max(self.timeout, MCP_TOOL_LISTING_TIMEOUT, listing_session.final_page_retry_window_seconds) + 5.0,
                 ),
                 1.0,
             )
+        except asyncio.CancelledError:
+            listing_session.set_lease_token(token)
+            raise
         except Exception:  # noqa: BLE001  # fail-open: lease sync must not fail tool listing
             verbose_logger.debug("MCP tool listing session lease hold failed")
         else:
@@ -1567,7 +1571,7 @@ class MCPClient:
             return None
         tracker: Final = listing_session_tracker()
         session_key, reattach = (self.server_url, listing_session.session_id), listing_session.reattaching
-        if tracker.is_closing(session_key):
+        if session_key in tracker.closing:
             return None
         release_active: Final = partial(tracker.release_active, session_key) if reattach else int
         owner_key, ttl = (listing_session.owner_scope, self.server_url), max(0.0, listing_session.ttl_seconds)
@@ -1608,12 +1612,13 @@ class MCPClient:
                 defer(delay if reattach else 0.0, terminator)
                 raise
             finally:
+                overlapped: Final = session_key in tracker.overlapping
                 release_active()
             if admitted or reattach:
                 token: Final = listing_session.lease_token
                 await self._release_listing_session_lease(listing_session, delay)
                 coord: Final = listing_session.lease_coordinator
-                if owned:
+                if owned and not overlapped:
                     listing_session.set_release_retained(
                         partial(tracker.expire_in, session_key)
                         if coord is None or token is None

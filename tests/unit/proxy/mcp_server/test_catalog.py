@@ -2217,7 +2217,7 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
         async def zremrangebyscore(self, name: str, _min: float | str, max_score: float | str) -> int:
             bucket: Final = self.zsets.get(name, {})
             cutoff: Final = float(max_score)
-            expired: Final = [member for member, score in bucket.items() if score <= cutoff]
+            expired: Final = [member for member, score in bucket.items() if float(_min) <= score <= cutoff]
             for member in expired:
                 bucket.pop(member, None)
             return len(expired)
@@ -2239,20 +2239,25 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
             key: Final = keys_and_args[0]
             cutoff: Final = float(keys_and_args[1])
             if script == catalog._HOLD_ACTIVE_LUA:
-                await self.zremrangebyscore(key, "-inf", cutoff)
+                await self.zremrangebyscore(key, 0, cutoff)
                 self.zsets.setdefault(key, {})[keys_and_args[3]] = float(keys_and_args[2])
             elif script == catalog._RELEASE_ACTIVE_LUA:
                 bucket: Final = self.zsets.setdefault(key, {})
-                for member in tuple(member for member in bucket if member.startswith("idle:")):
-                    bucket.pop(member)
-                if float(keys_and_args[2]) > 0:
-                    bucket[keys_and_args[4]] = float(keys_and_args[3])
+                contended: Final = "contended" in bucket
+                await self.zremrangebyscore(key, "-inf", cutoff)
                 bucket.pop(keys_and_args[5], None)
-                await self.zremrangebyscore(key, "-inf", cutoff)
+                bucket.pop("idle", None)
+                if bucket:
+                    bucket["contended"] = -1.0
+                elif not contended:
+                    bucket[keys_and_args[4]] = -1.0
+                if float(keys_and_args[2]) > 0:
+                    bucket["idle"] = float(keys_and_args[3])
             elif script == catalog._SHORTEN_IDLE_LUA:
-                if keys_and_args[3] in self.zsets.get(key, {}):
-                    self.zsets[key][keys_and_args[3]] = float(keys_and_args[2])
-                await self.zremrangebyscore(key, "-inf", cutoff)
+                holds: Final = self.zsets.get(key, {})
+                if "idle" in holds and holds.get(keys_and_args[3]) == -1.0:
+                    holds["idle"] = min(holds["idle"], float(keys_and_args[2]))
+                await self.zremrangebyscore(key, 0, cutoff)
             else:
                 raise AssertionError(f"Unexpected Lua script: {script}")
             top: Final = await self.zrevrange(key, 0, 0, withscores=True)
@@ -2512,3 +2517,38 @@ async def test_partial_continuation_failure_releases_abandoned_upstream_session(
             now=100,
         )
     assert released == [("sid-srv-a", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_session_bound_listing_fits_40_servers_over_24_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    servers: Final = tuple(f"00000000-0000-4000-8000-{index:012d}" for index in range(40))
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        offset: Final = int(cursor or "0")
+        return page(f"tool-{server_id}-{offset}", str(offset + 10) if offset < 230 else None)
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        if cursor is None:
+            session.session_id = server_id.replace("-", "")
+            session.protocol_version = "2025-11-25"
+        assert session.session_id == server_id.replace("-", "")
+        assert session.protocol_version == "2025-11-25"
+        return await fetch(server_id, cursor)
+
+    cursor: str | None = None
+    for index in range(24):
+        result = await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="a" * 64,
+            snapshot="b" * 64,
+            server_ids=servers,
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=100,
+        )
+        assert len(result.tools) == len(servers)
+        cursor = result.next_cursor
+        assert bool(cursor) == (index < 23)
