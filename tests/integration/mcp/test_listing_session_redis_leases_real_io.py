@@ -90,6 +90,15 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
         await coordinator.release_active(server_url, session_id, "final", 0.0)
         assert await coordinator.remaining_hold_seconds(server_url, session_id) == 0.0
 
+        await coordinator.hold_active(server_url, abandoned_session, "late", 35.0)
+        with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
+            # An older worker renews the cursor while the late attempt is still running.
+            raw.zadd(abandoned_key, {"idle": time.time() + 600.0})
+            raw.zremrangebyscore(abandoned_key, "-inf", time.time())
+        await coordinator.release_active(server_url, abandoned_session, "late", 600.0)
+        await coordinator.shorten_idle(server_url, abandoned_session, "late", 1.0)
+        assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) > 590.0
+
         # Closed markers: non-positive TTL is a no-op; positive TTL persists and filters.
         assert await coordinator.filter_closed(()) == frozenset()
         await coordinator.mark_closed(server_url, session_id, 0.0)

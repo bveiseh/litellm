@@ -893,11 +893,8 @@ class _ListingState(BaseModel):
             payload: Final = self.model_dump_json(exclude_none=True, exclude_defaults=compact, by_alias=compact)
             return seal_state(_JSON_VALUE.validate_json(payload), purpose=purpose, expires_at=self.expires_at, now=now)
 
-        # Keep the existing wire format whenever it fits.
         sealed: Final = encode(False)
-        if isinstance(sealed, Error) and sealed.error == StateTokenError.TOO_LARGE:
-            return encode(True)
-        return sealed
+        return encode(True) if isinstance(sealed, Error) and sealed.error == StateTokenError.TOO_LARGE else sealed
 
 
 async def prepare_tool_listing_headers(
@@ -1144,7 +1141,10 @@ _HOLD_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
     "redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now)\n"
     "local idle = redis.call('ZSCORE', KEYS[1], 'idle') and 1 or 0\n"
-    "if redis.call('ZCOUNT', KEYS[1], 0, '+inf') == idle then redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', 0) end\n"
+    "if redis.call('ZCOUNT', KEYS[1], 0, '+inf') == idle then\n"
+    "  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', 0)\n"
+    "  redis.call('ZADD', KEYS[1], -1, 'generation')\n"
+    "end\n"
     "redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3])\n" + _LEASE_TTL_TAIL_LUA
 )
 
@@ -1157,6 +1157,11 @@ _IDLE_MAX_LUA: Final = (
 
 _RELEASE_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
+    # Older releases remove all negative scores, leaving only the renewed shared deadline.
+    "local idle = redis.call('ZSCORE', KEYS[1], 'idle')\n"
+    "if idle and redis.call('ZCOUNT', KEYS[1], '-inf', 0) == 0 then\n"
+    "  redis.call('ZADD', KEYS[1], -tonumber(idle), 'legacy')\n"
+    "end\n"
     "redis.call('ZREM', KEYS[1], ARGV[5])\n"
     "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], -tonumber(ARGV[3]), ARGV[4]) end\n" + _IDLE_MAX_LUA
 )
@@ -1221,14 +1226,9 @@ class _RedisToolListingSessionLeaseCoordinator:
 
     async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
         now: Final = time.time()
-        await self._client().eval(
-            _SHORTEN_IDLE_LUA,
-            1,
-            self._key(server_url, session_id),
-            repr(now),
-            repr(now + max(0.0, idle_seconds)),
-            f"idle:{token}",
-        )
+        key: Final = self._key(server_url, session_id)
+        deadline: Final = now + max(0.0, idle_seconds)
+        await self._client().eval(_SHORTEN_IDLE_LUA, 1, key, repr(now), repr(deadline), f"idle:{token}")
 
     async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
         now: Final = time.time()
