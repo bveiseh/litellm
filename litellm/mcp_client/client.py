@@ -369,6 +369,12 @@ class _RetainedListingSession:
     pending_delay: float | None = None
 
 
+class _ListingReleases:
+    def __init__(self) -> None:
+        self.outstanding = 0
+        self.retry_delay = 0.0
+
+
 class _ToolListingSessionTracker:
     def __init__(
         self,
@@ -380,8 +386,8 @@ class _ToolListingSessionTracker:
         self._loop_ref: Final[ReferenceType[asyncio.AbstractEventLoop]] = weakref_ref(loop)
         self._max_per_owner, self._max_total = max_per_owner, max_total
         self._entries: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: bounded LRU registry
-        self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: over-cap deferred cleanups
-        self.overlapping: Final[set[_SessionKey]] = set()  # mutable-ok: concurrent continuations share one deadline
+        self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: deferred timers
+        self._releases: Final[dict[_SessionKey, _ListingReleases]] = {}  # mutable-ok: one group per retained session
         self.closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
         self._active_counts: Final[dict[_SessionKey, int]] = {}  # mutable-ok: tracks in-flight local continuations
         self._pending_cleanups: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks deferred DELETE tasks
@@ -451,8 +457,8 @@ class _ToolListingSessionTracker:
     def pause_expiration(self, session_key: _SessionKey) -> None:
         if session_key in self.closing:
             raise MCPError(code=-32602, message="Upstream session is closing; start a fresh listing")
-        if self.is_active(session_key):
-            self.overlapping.add(session_key)
+        if not self.is_active(session_key):
+            self._releases.pop(session_key, None)
         self._active_counts[session_key] = self._active_counts.get(session_key, 0) + 1
         loop: Final = self._active_loop()
         for store in (self._entries, self._deferred):
@@ -466,7 +472,6 @@ class _ToolListingSessionTracker:
             self._active_counts[session_key] = remaining
             return
         self._active_counts.pop(session_key, None)
-        self.overlapping.discard(session_key)
         for is_deferred, store in ((False, self._entries), (True, self._deferred)):
             if (existing := store.get(session_key)) is None or existing.pending_delay is None:
                 continue
@@ -496,12 +501,11 @@ class _ToolListingSessionTracker:
                 elif not active and (existing.timer is None or existing.timer.cancelled()):
                     self._arm(session_key, existing, delay, deferred=is_deferred)
                 return
-        use_deferred: Final = not self._has_capacity(owner_key)
         entry: Final = _RetainedListingSession(owner_key, terminate, None, delay if active else None)
         if active:
-            (self._deferred if use_deferred else self._entries)[session_key] = entry
+            self._deferred[session_key] = entry
         else:
-            self._arm(session_key, entry, delay, deferred=use_deferred)
+            self._arm(session_key, entry, delay, deferred=True)
 
     def defer_overflow(
         self, key: _SessionKey, owner: _SessionKey, delay: float, terminate: _SessionTerminator, renew: bool
@@ -525,7 +529,25 @@ class _ToolListingSessionTracker:
             return ()
         return tuple(k for k in pool if self._active_counts.get(k, 0) == 0)
 
+    def release_callback(self, key: _SessionKey) -> Callable[[float], None]:
+        group: Final = self._releases.setdefault(key, _ListingReleases())
+        group.outstanding += 1
+        released = False  # rebind-ok: each callback may release only once
+
+        def abandon(delay: float) -> None:
+            nonlocal released
+            if released or self._releases.get(key) is not group:
+                return
+            released = True  # rebind-ok: ignore repeated cleanup of the same response
+            group.outstanding -= 1
+            group.retry_delay = max(group.retry_delay, delay)
+            if group.outstanding == 0:
+                self.expire_in(key, group.retry_delay)
+
+        return abandon
+
     def discard(self, session_key: _SessionKey) -> None:
+        self._releases.pop(session_key, None)
         self._pop_cancel(session_key)
         self._pop_cancel(session_key, deferred=True)
 
@@ -539,6 +561,7 @@ class _ToolListingSessionTracker:
             delay: Final = clamped if existing.pending_delay is None else min(existing.pending_delay, clamped)
             store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
         elif delay_seconds <= 0:
+            self._releases.pop(session_key, None)
             self._pop_cancel(session_key, deferred=is_deferred)
             self._spawn_termination(existing.terminate)
         elif (loop := self._active_loop()) is not None:
@@ -551,6 +574,7 @@ class _ToolListingSessionTracker:
     def _on_expired(self, session_key: _SessionKey, deferred: bool = False) -> None:
         store: Final = self._deferred if deferred else self._entries
         if self._active_counts.get(session_key, 0) == 0 and (entry := store.pop(session_key, None)) is not None:
+            self._releases.pop(session_key, None)
             self._spawn_termination(entry.terminate)
 
     def spawn_cleanup(self, work: _SessionTerminator) -> None:
@@ -1538,15 +1562,18 @@ class MCPClient:
         return min(remaining, step) if step > 0 else remaining
 
     async def _shorten_listing_session_lease(
-        self, coord: ToolListingSessionLeaseCoordinator, session_key: _SessionKey, token: str, delay_seconds: float
+        self,
+        coord: ToolListingSessionLeaseCoordinator,
+        session_key: _SessionKey,
+        token: str,
+        delay_seconds: float,
+        release: Callable[[float], None],
     ) -> None:
         try:
             await asyncio.wait_for(coord.shorten_idle(*session_key, token, delay_seconds), 1.0)
         except Exception:  # noqa: BLE001  # fail-open: leave cursor-TTL expiry intact when Redis release fails
             return
-        tracker: Final = listing_session_tracker()
-        if not tracker.is_active(session_key):
-            tracker.expire_in(session_key, delay_seconds)
+        release(delay_seconds)
 
     async def _reject_listing_session(
         self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, retry_delete: Callable[[], None]
@@ -1612,18 +1639,18 @@ class MCPClient:
                 defer(delay if reattach else 0.0, terminator)
                 raise
             finally:
-                overlapped: Final = session_key in tracker.overlapping
                 release_active()
             if admitted or reattach:
+                release: Final = tracker.release_callback(session_key) if owned else None
                 token: Final = listing_session.lease_token
                 await self._release_listing_session_lease(listing_session, delay)
                 coord: Final = listing_session.lease_coordinator
-                if owned and not overlapped:
+                if release is not None:
                     listing_session.set_release_retained(
-                        partial(tracker.expire_in, session_key)
+                        release
                         if coord is None or token is None
                         else lambda d, c=coord, t=token: tracker.spawn_cleanup(
-                            partial(self._shorten_listing_session_lease, c, session_key, t, d)
+                            partial(self._shorten_listing_session_lease, c, session_key, t, d, release)
                         )
                     )
                 return None

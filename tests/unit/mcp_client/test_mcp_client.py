@@ -5919,10 +5919,11 @@ async def test_redis_hold_read_failure_defers_cleanup_until_recovery_or_cursor_t
     )
     assert deleted_ids == [], "Redis read failure must defer cleanup rather than delete an active session"
     key_recover: Final = ("https://example.com/mcp-redis-outage", "sess-recover")
-    assert key_recover in isolated_tracker._entries
+    assert key_recover in isolated_tracker._deferred
+    assert key_recover not in isolated_tracker._entries
 
     coordinator_recover.fail_reads = False
-    entry_recover: Final = isolated_tracker._entries.pop(key_recover)
+    entry_recover: Final = isolated_tracker._deferred.pop(key_recover)
     if entry_recover.timer is not None:
         entry_recover.timer.cancel()
     await entry_recover.terminate()
@@ -5939,11 +5940,12 @@ async def test_redis_hold_read_failure_defers_cleanup_until_recovery_or_cursor_t
         retry_step=30.0,
     )
     key_expiry: Final = ("https://example.com/mcp-redis-outage", "sess-ttl-expiry")
-    assert key_expiry in isolated_tracker._entries
+    assert key_expiry in isolated_tracker._deferred
+    assert key_expiry not in isolated_tracker._entries
     assert deleted_ids == ["sess-recover"]
 
     now[0] = 700.0
-    entry_expiry: Final = isolated_tracker._entries.pop(key_expiry)
+    entry_expiry: Final = isolated_tracker._deferred.pop(key_expiry)
     if entry_expiry.timer is not None:
         entry_expiry.timer.cancel()
     await entry_expiry.terminate()
@@ -6177,8 +6179,9 @@ async def test_finalize_cancellation_during_delete_preserves_retry_decision(
 
     assert deleted_ids == ["sess-delete-cancelled"]
     if status == 503:
-        retry: Final = isolated_tracker._entries[session_key].timer
+        retry: Final = isolated_tracker._deferred[session_key].timer
         assert retry is not None and not retry.cancelled()
+        assert session_key not in isolated_tracker._entries
         isolated_tracker.discard(session_key)
     assert session_key not in isolated_tracker._entries
     assert isolated_tracker.try_retain(
@@ -6314,8 +6317,8 @@ async def test_cleanup_spares_a_session_an_overflow_continuation_deferred_during
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("first_failure", "over_cap"),
-    [("503", False), ("connect_error", False), ("503", True)],
-    ids=["final_page_503", "final_page_transport_error", "cap_rejection_503"],
+    [("503", False), ("connect_error", False), ("503", True), ("429", False)],
+    ids=["final_page_503", "final_page_transport_error", "cap_rejection_503", "final_page_429"],
 )
 async def test_failed_immediate_delete_is_retried(
     monkeypatch: pytest.MonkeyPatch, first_failure: str, over_cap: bool
@@ -6349,7 +6352,10 @@ async def test_failed_immediate_delete_is_retried(
         with suppress(httpx2.ConnectError):
             await client._finalize_listing_session(http_client, session)
     assert outcomes == [first_failure]
+    if not over_cap:
+        assert tracker.try_retain((server_url, "sid-next"), ("caller-a", server_url), 600.0, keep_open)
     await clock.advance(30.0)
+    tracker.discard((server_url, "sid-next"))
 
     assert outcomes == [first_failure, "204"], "a transient failure of the immediate DELETE must be retried"
     tracker.discard((server_url, "sid-retained"))
@@ -6839,6 +6845,9 @@ async def test_abandoned_continuation_closes_after_retry_window_unless_a_retry_r
         assert renewed.next_cursor == "page-3"
     shorten_resume.set()
     await clock.advance(0.0)
+    timer: Final = tracker._entries[(server_url, "sid-abandoned")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(600.0 if retry_renews_during_shorten else 30.0)
     await clock.advance(31.0)
 
     assert deleted == expected_deleted
@@ -6986,4 +6995,38 @@ async def test_listing_cancelled_hold_releases_token_and_covers_listing_timeout(
         await client._finalize_listing_session(http_client, session)
     lease.release_active.assert_awaited_once_with(url, "sid", token, session.ttl_seconds)
     assert not tracker.is_active((url, "sid"))
+    tracker.discard((url, "sid"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renew", [False, True])
+@pytest.mark.parametrize("coordinated", [False, True])
+async def test_listing_overlapping_failed_pages_release_only_their_own_timer(
+    monkeypatch: pytest.MonkeyPatch, renew: bool, coordinated: bool
+) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    client: Final = MCPClient(server_url=url)
+    lease: Final = AsyncMock() if coordinated else None
+    sessions: Final = tuple(ToolListingSession("sid", ttl_seconds=600.0, lease_coordinator=lease) for _ in range(2))
+    async with httpx2.AsyncClient() as http_client:
+        for session in sessions:
+            await client._pause_listing_session_expiration(http_client, session)
+        for index, session in enumerate(sessions):
+            if renew and index == 0:
+                session.retain_for_page(had_cursor=True, has_next_cursor=True)
+            else:
+                session.stop_retaining(preserve_reattaching=True)
+            await client._finalize_listing_session(http_client, session)
+    sessions[1].release_retained(30.0)
+    if not renew:
+        sessions[0].release_retained(30.0)
+    await clock.advance(0.0)
+    timer: Final = tracker._entries[(url, "sid")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(600.0 if renew else 30.0)
+    if lease is not None:
+        assert lease.shorten_idle.await_count == (1 if renew else 2)
     tracker.discard((url, "sid"))
