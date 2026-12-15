@@ -555,7 +555,7 @@ async def test_a_subscription_target_connects_with_the_callers_selected_credenti
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_targets(
+async def test_a_missing_profile_only_excludes_its_server_from_notification_targets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = ProfileUpstream()
@@ -567,7 +567,15 @@ async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_ta
     manager.config_mcp_servers = {**manager.config_mcp_servers, "wiki": wiki}
     install_profile_manager(monkeypatch, manager)
 
-    with pytest.raises(HTTPException) as refused:
-        await subscriptions._targets(prepare_context(caller_granted("ghost")))
+    context: Final = prepare_context(caller_granted("ghost"))
+    targets: Final = await subscriptions._targets(context)
+    assert [target.server.server_id for target in targets] == ["wiki"]
 
+    with pytest.raises(HTTPException) as refused:
+        await subscriptions._resource_targets(context)
     assert refused.value.status_code == 500
+
+    manager.config_mcp_servers = {"tickets": manager.config_mcp_servers["tickets"]}
+    with pytest.raises(HTTPException) as all_refused:
+        await subscriptions._targets(context)
+    assert all_refused.value.status_code == 500

@@ -221,8 +221,6 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
             auth,
             preflight_token=False,
         )
-        if resolutions.left_out:
-            raise_unusable_profile(resolutions.left_out[0][1])
         from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 
         allowed: Final = tuple(
@@ -256,6 +254,8 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
                 return refusal
             return SubscriptionTarget(server, client, await client.subscription_auth_fingerprint())
 
+        if resolutions.left_out and (not allowed or not allow_partial_refusal):
+            raise_unusable_profile(resolutions.left_out[0][1])
         prepared: Final = [await prepare(server) for server in allowed]
         targets: Final = tuple(item for item in prepared if isinstance(item, SubscriptionTarget))
         refusals: Final = [item for item in prepared if isinstance(item, MCPUpstreamAuthError)]
@@ -263,7 +263,7 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
             raise refusals[0]
         if refusals and not allow_partial_refusal:
             raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
-        return _SubscriptionTargets(targets, has_refusals=bool(refusals))
+        return _SubscriptionTargets(targets, has_refusals=bool(refusals or resolutions.left_out))
 
 
 async def _resource_targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:

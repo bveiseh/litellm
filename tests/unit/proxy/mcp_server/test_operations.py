@@ -616,6 +616,13 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
             input_responses={"confirm": ElicitResult(action="accept")},
         )
     )
+    with monkeypatch.context() as revoked:
+        revoked.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["other-id"]))
+        with pytest.raises(HTTPException) as refusal:
+            await GatewayOperations().execute(resumed_request, context)
+        assert refusal.value.status_code == 403
+        assert read_calls.empty()
+
     completed: Final = await GatewayOperations().execute(resumed_request, context)
     assert completed == ReadResourceResult(contents=[TextResourceContents(uri=stale_uri, text="resumed-ok")])
     assert read_calls.get_nowait() == ("owner.example", stale_uri, "upstream-step-1")

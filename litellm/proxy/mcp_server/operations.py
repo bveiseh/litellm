@@ -4434,6 +4434,10 @@ async def validate_continuation(operation: InteractionOperation, context: Operat
     state: Final = open_continuation(operation, context, now=int(time.time()))
     if state is not None:
         target: Final = global_mcp_server_manager.get_mcp_server_by_id(state.target_id)
+        if target is not None and not _admits(
+            await _get_allowed_mcp_servers(context.user_api_key_auth, context.mcp_servers, context.client_ip), target
+        ):
+            raise HTTPException(status_code=403, detail="Access to the MCP continuation target was revoked.")
         effective: Final = (
             await resolve_usable_server(target, context.user_api_key_auth, preflight_token=False)
             if target is not None
