@@ -7058,3 +7058,46 @@ async def test_listing_early_failure_preserves_concurrent_retry_until_its_outcom
     assert timer is not None
     assert timer.when() == pytest.approx(600.0 if cancel_peer else 30.0)
     tracker.discard((url, "sid"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coordinated", [False, True])
+@pytest.mark.parametrize("renew", [False, True])
+async def test_listing_terminal_error_after_abandonment_respects_peer_deadline(
+    monkeypatch: pytest.MonkeyPatch, renew: bool, coordinated: bool
+) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    client: Final = MCPClient(server_url=url)
+    lease: Final = AsyncMock() if coordinated else None
+    if lease is not None:
+        lease.remaining_hold_seconds.return_value = 600.0 if renew else 30.0
+    first, peer = (ToolListingSession("sid", ttl_seconds=600.0, lease_coordinator=lease) for _ in range(2))
+    deleted: Final[list[str]] = []
+
+    def delete(request: httpx2.Request) -> httpx2.Response:
+        deleted.append(request.method)
+        return httpx2.Response(204)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(delete)) as http_client:
+        await client._pause_listing_session_expiration(http_client, first)
+        await client._pause_listing_session_expiration(http_client, peer)
+        if renew:
+            first.retain_for_page(had_cursor=True, has_next_cursor=True)
+        else:
+            first.stop_retaining_on_error(TimeoutError())
+        await client._finalize_listing_session(http_client, first)
+        if not renew:
+            first.release_retained(30.0)
+            await clock.advance(0.0)
+            if lease is not None:
+                lease.shorten_idle.assert_awaited_once()
+        peer.stop_retaining_on_error(MCPError(code=-32602, message="Invalid cursor"))
+        await client._finalize_listing_session(http_client, peer)
+    assert not deleted
+    timer: Final = tracker._entries[(url, "sid")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(600.0 if renew else 30.0)
+    tracker.discard((url, "sid"))

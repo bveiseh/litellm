@@ -541,10 +541,17 @@ class _ToolListingSessionTracker:
             released = True  # rebind-ok: ignore repeated cleanup of the same response
             group.outstanding -= 1
             group.retry_delay = max(group.retry_delay, delay)
-            if group.outstanding == 0 and not self.is_active(key):
-                self.expire_in(key, group.retry_delay)
+            self.expire_if_abandoned(key)
 
         return abandon
+
+    def has_retained_response(self, key: _SessionKey) -> bool:
+        return key in self._releases
+
+    def expire_if_abandoned(self, key: _SessionKey) -> None:
+        group: Final = self._releases.get(key)
+        if group is not None and group.outstanding == 0 and not self.is_active(key):
+            self.expire_in(key, group.retry_delay)
 
     def discard(self, session_key: _SessionKey) -> None:
         self._releases.pop(session_key, None)
@@ -1656,6 +1663,8 @@ class MCPClient:
                 return None
             return await self._reject_listing_session(http_client, listing_session, retry_delete)
         release_active()
+        if reattach:
+            tracker.expire_if_abandoned(session_key)
         try:
             await self._release_listing_session_lease(listing_session, 0.0)
             if tracker.is_active(session_key):
@@ -1664,7 +1673,7 @@ class MCPClient:
                 remaining: Final = await self._remaining_listing_session_hold(
                     listing_session.lease_coordinator, listing_session.session_id, bounded=True
                 )
-                if tracker.is_active(session_key):
+                if tracker.is_active(session_key) or tracker.has_retained_response(session_key):
                     return None
                 if (defer_for := MCPClient._defer_delay(remaining, ttl, retry_step)) > 0:
                     defer(defer_for, terminator)
