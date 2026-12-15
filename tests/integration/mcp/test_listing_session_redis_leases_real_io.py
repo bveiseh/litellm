@@ -90,6 +90,18 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
         await coordinator.release_active(server_url, session_id, "final", 0.0)
         assert await coordinator.remaining_hold_seconds(server_url, session_id) == 0.0
 
+        for final_delay in (30.0, 0.0):
+            await coordinator.hold_active(server_url, abandoned_session, "page", 65.0)
+            await coordinator.release_active(server_url, abandoned_session, "page", 600.0)
+            await coordinator.hold_active(server_url, abandoned_session, "next", 65.0)
+            with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
+                # An older worker removes negative scores even when it only reads the lease.
+                raw.zremrangebyscore(abandoned_key, "-inf", time.time())
+            assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) > 590.0
+            await coordinator.release_active(server_url, abandoned_session, "next", final_delay)
+            remaining = await coordinator.remaining_hold_seconds(server_url, abandoned_session)
+            assert remaining == pytest.approx(final_delay, abs=1.0)
+
         await coordinator.hold_active(server_url, abandoned_session, "late", 35.0)
         with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
             # An older worker renews the cursor while the late attempt is still running.

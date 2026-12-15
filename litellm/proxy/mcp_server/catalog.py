@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import CacheableResult
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from typing_extensions import Self
 
 from litellm._logging import verbose_logger
@@ -42,8 +42,6 @@ if TYPE_CHECKING:
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
     from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerOutcome
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-    from litellm.proxy.mcp_server.outbound_credentials.result import Result
-    from litellm.proxy.mcp_server.state_tokens import StateTokenError
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.mcp_server.tool_registry import MCPTool
 
@@ -689,7 +687,7 @@ async def paginate_catalog(
     from litellm.constants import MCP_TOOL_LISTING_CURSOR_TTL_SECONDS, MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy.mcp_server.state_tokens import open_state
+    from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))
     purpose: Final = "mcp.catalog.list.v1:" + method
@@ -814,7 +812,12 @@ async def paginate_catalog(
         raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
-        sealed: Final = following_state.seal(purpose, now)
+        sealed: Final = seal_state(
+            _JSON_VALUE.validate_json(following_state.model_dump_json(exclude_none=True)),
+            purpose=purpose,
+            expires_at=following_state.expires_at,
+            now=now,
+        )
         if isinstance(sealed, Error):
             _release_abandoned_sessions(sessions, max_delay=0.0, only_new=True)
             raise MCPError(code=INVALID_PARAMS, message=sealed.error.value)
@@ -868,12 +871,8 @@ class _UpstreamPosition(BaseModel):
     failed: bool = False
     revision: str | int | None = None
     seen: tuple[str, ...] = ()
-    session_id: str | None = Field(
-        default=None, repr=False, validation_alias=AliasChoices("session_id", "sid"), serialization_alias="sid"
-    )
-    protocol_version: str | None = Field(
-        default=None, validation_alias=AliasChoices("protocol_version", "pv"), serialization_alias="pv"
-    )
+    session_id: str | None = Field(default=None, repr=False)
+    protocol_version: str | None = None
 
 
 class _ListingState(BaseModel):
@@ -884,17 +883,6 @@ class _ListingState(BaseModel):
     expires_at: int
     positions: tuple[_UpstreamPosition, ...]
     failures: Mapping[str, JsonValue] = {}
-
-    def seal(self, purpose: str, now: int) -> Result[str, StateTokenError]:
-        from litellm.proxy.mcp_server.outbound_credentials.result import Error
-        from litellm.proxy.mcp_server.state_tokens import StateTokenError, seal_state
-
-        def encode(compact: bool) -> Result[str, StateTokenError]:
-            payload: Final = self.model_dump_json(exclude_none=True, exclude_defaults=compact, by_alias=compact)
-            return seal_state(_JSON_VALUE.validate_json(payload), purpose=purpose, expires_at=self.expires_at, now=now)
-
-        sealed: Final = encode(False)
-        return encode(True) if isinstance(sealed, Error) and sealed.error == StateTokenError.TOO_LARGE else sealed
 
 
 async def prepare_tool_listing_headers(
@@ -1140,10 +1128,15 @@ _LEASE_TTL_TAIL_LUA: Final = (
 _HOLD_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
     "redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now)\n"
-    "local idle = redis.call('ZSCORE', KEYS[1], 'idle') and 1 or 0\n"
-    "if redis.call('ZCOUNT', KEYS[1], 0, '+inf') == idle then\n"
+    "local idle = redis.call('ZSCORE', KEYS[1], 'idle')\n"
+    "if redis.call('ZCOUNT', KEYS[1], 0, '+inf') == (idle and 1 or 0) then\n"
     "  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', 0)\n"
     "  redis.call('ZADD', KEYS[1], -1, 'generation')\n"
+    # Keep the previous deadline visible to old readers until a response replaces it.
+    "  if idle then\n"
+    "    redis.call('ZADD', KEYS[1], idle, 'prior')\n"
+    "    redis.call('ZREM', KEYS[1], 'idle')\n"
+    "  end\n"
     "end\n"
     "redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3])\n" + _LEASE_TTL_TAIL_LUA
 )
@@ -1162,7 +1155,7 @@ _RELEASE_ACTIVE_LUA: Final = (
     "if idle and redis.call('ZCOUNT', KEYS[1], '-inf', 0) == 0 then\n"
     "  redis.call('ZADD', KEYS[1], -tonumber(idle), 'legacy')\n"
     "end\n"
-    "redis.call('ZREM', KEYS[1], ARGV[5])\n"
+    "redis.call('ZREM', KEYS[1], 'prior', ARGV[5])\n"
     "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], -tonumber(ARGV[3]), ARGV[4]) end\n" + _IDLE_MAX_LUA
 )
 
