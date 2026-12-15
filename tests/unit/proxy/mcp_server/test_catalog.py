@@ -2529,3 +2529,38 @@ async def test_partial_continuation_failure_releases_abandoned_upstream_session(
             now=100,
         )
     assert released == [("sid-srv-a", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_session_bound_listing_fits_40_servers_over_24_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    servers: Final = tuple(f"00000000-0000-4000-8000-{index:012d}" for index in range(40))
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        offset: Final = int(cursor or "0")
+        return page(f"tool-{server_id}-{offset}", str(offset + 10) if offset < 230 else None)
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        if cursor is None:
+            session.session_id = server_id.replace("-", "")
+            session.protocol_version = "2025-11-25"
+        assert session.session_id == server_id.replace("-", "")
+        assert session.protocol_version == "2025-11-25"
+        return await fetch(server_id, cursor)
+
+    cursor: str | None = None
+    for index in range(24):
+        result = await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="a" * 64,
+            snapshot="b" * 64,
+            server_ids=servers,
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=100,
+        )
+        assert len(result.tools) == len(servers)
+        cursor = result.next_cursor
+        assert bool(cursor) == (index < 23)
