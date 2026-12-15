@@ -541,7 +541,7 @@ class _ToolListingSessionTracker:
             released = True  # rebind-ok: ignore repeated cleanup of the same response
             group.outstanding -= 1
             group.retry_delay = max(group.retry_delay, delay)
-            if group.outstanding == 0:
+            if group.outstanding == 0 and not self.is_active(key):
                 self.expire_in(key, group.retry_delay)
 
         return abandon

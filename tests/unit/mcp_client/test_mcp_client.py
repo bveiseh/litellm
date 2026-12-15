@@ -7030,3 +7030,31 @@ async def test_listing_overlapping_failed_pages_release_only_their_own_timer(
     if lease is not None:
         assert lease.shorten_idle.await_count == (1 if renew else 2)
     tracker.discard((url, "sid"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_peer", [True, False])
+async def test_listing_early_failure_preserves_concurrent_retry_until_its_outcome(
+    monkeypatch: pytest.MonkeyPatch, cancel_peer: bool
+) -> None:
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    url: Final = "https://example.com/mcp"
+    client: Final = MCPClient(server_url=url)
+    first: Final = ToolListingSession("sid", ttl_seconds=600.0)
+    peer: Final = ToolListingSession("sid", ttl_seconds=600.0)
+    async with httpx2.AsyncClient() as http_client:
+        await client._pause_listing_session_expiration(http_client, first)
+        await client._pause_listing_session_expiration(http_client, peer)
+        first.stop_retaining(preserve_reattaching=True)
+        await client._finalize_listing_session(http_client, first)
+        first.release_retained(30.0)
+        peer.stop_retaining(preserve_reattaching=True)
+        await client._finalize_listing_session(http_client, peer)
+        if not cancel_peer:
+            peer.release_retained(30.0)
+    timer: Final = tracker._entries[(url, "sid")].timer
+    assert timer is not None
+    assert timer.when() == pytest.approx(600.0 if cancel_peer else 30.0)
+    tracker.discard((url, "sid"))
