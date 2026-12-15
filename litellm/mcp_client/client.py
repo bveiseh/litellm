@@ -381,6 +381,7 @@ class _ToolListingSessionTracker:
         self._max_per_owner, self._max_total = max_per_owner, max_total
         self._entries: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: bounded LRU registry
         self._deferred: Final[dict[_SessionKey, _RetainedListingSession]] = {}  # mutable-ok: over-cap deferred cleanups
+        self._closing: Final[set[_SessionKey]] = set()  # mutable-ok: in-flight upstream DELETEs
         self._active_counts: Final[dict[_SessionKey, int]] = {}  # mutable-ok: tracks in-flight local continuations
         self._pending_cleanups: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks deferred DELETE tasks
 
@@ -435,7 +436,23 @@ class _ToolListingSessionTracker:
             self._arm(session_key, entry, delay)
         return True
 
+    def is_closing(self, key: _SessionKey) -> bool:
+        return key in self._closing
+
+    async def delete_if_idle(
+        self, key: _SessionKey, delete: Callable[[], Awaitable[httpx2.Response]]
+    ) -> httpx2.Response | None:
+        if self.is_retained_or_active(key) or self.is_closing(key):
+            return None
+        self._closing.add(key)
+        try:
+            return await delete()
+        finally:
+            self._closing.discard(key)
+
     def pause_expiration(self, session_key: _SessionKey) -> None:
+        if self.is_closing(session_key):
+            raise MCPError(code=-32602, message="Upstream session is closing; start a fresh listing")
         self._active_counts[session_key] = self._active_counts.get(session_key, 0) + 1
         loop: Final = self._active_loop()
         for store in (self._entries, self._deferred):
@@ -1531,7 +1548,7 @@ class MCPClient:
         self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, retry_delete: Callable[[], None]
     ) -> MCPError | None:
         try:
-            await self._delete_listing_session_or_defer(http_client, listing_session, retry_delete)
+            await self._delete_listing_session_http(http_client, listing_session.headers, retry_delete)
         except Exception:  # noqa: BLE001  # cleanup failure must not mask capacity rejection
             verbose_logger.debug("MCP tool listing session termination failed")
         if not listing_session.requires_retention:
@@ -1550,6 +1567,8 @@ class MCPClient:
             return None
         tracker: Final = listing_session_tracker()
         session_key, reattach = (self.server_url, listing_session.session_id), listing_session.reattaching
+        if tracker.is_closing(session_key):
+            return None
         release_active: Final = partial(tracker.release_active, session_key) if reattach else int
         owner_key, ttl = (listing_session.owner_scope, self.server_url), max(0.0, listing_session.ttl_seconds)
         retry_step: Final = listing_session.final_page_retry_window_seconds or min(ttl, 5.0)
@@ -1623,29 +1642,35 @@ class MCPClient:
                 defer(retry_step or min(ttl, 5.0), terminator)
             raise
         tracker.discard(session_key)
-        delete_response: Final = await self._delete_listing_session_or_defer(http_client, listing_session, retry_delete)
-        if delete_response.status_code < 300 or delete_response.status_code in {404, 410}:
+        delete_response: Final = await self._delete_listing_session_http(
+            http_client, listing_session.headers, retry_delete
+        )
+        if delete_response is not None and (
+            delete_response.status_code < 300 or delete_response.status_code in {404, 410}
+        ):
             await self._mark_listing_session_closed(listing_session.lease_coordinator, listing_session.session_id, ttl)
         return None
 
-    async def _delete_listing_session_or_defer(
-        self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, defer: Callable[[], None]
-    ) -> httpx2.Response:
-        """DELETE the upstream session now, handing a transient failure to `defer` for a bounded retry."""
-        try:
-            response: Final = await self._delete_listing_session_http(http_client, listing_session.headers)
-        except Exception:
-            defer()
-            raise
-        if response.status_code in _RETRYABLE_DELETE_STATUSES:
-            defer()
-        return response
-
     async def _delete_listing_session_http(
-        self, http_client: httpx2.AsyncClient, headers: Mapping[str, str]
-    ) -> httpx2.Response:
+        self, http_client: httpx2.AsyncClient, headers: Mapping[str, str], defer: Callable[[], None] | None = None
+    ) -> httpx2.Response | None:
+        url: Final = self.server_url or ""
+        session_id: Final = httpx2.Headers(headers)["mcp-session-id"]
+
+        async def delete() -> httpx2.Response:
+            # Schedule retries inside the shield, before caller cancellation can hide the response.
+            try:
+                response: Final = await request_within_origin(http_client, "DELETE", url, headers=headers)
+            except (Exception, asyncio.CancelledError):
+                if defer is not None:
+                    defer()
+                raise
+            if defer is not None and response.status_code in _RETRYABLE_DELETE_STATUSES:
+                defer()
+            return response
+
         return await _run_bounded_cleanup(
-            partial(request_within_origin, http_client, "DELETE", self.server_url or "", headers=headers),
+            partial(listing_session_tracker().delete_if_idle, (url, session_id), delete),
             anyio.current_time() + 1,
         )
 
@@ -1708,6 +1733,8 @@ class MCPClient:
 
         try:
             delete_response: Final = await self._delete_listing_session_http(http_client, session_headers)
+            if delete_response is None:
+                return
             if delete_response.status_code < 300 or delete_response.status_code in {404, 410}:
                 await self._mark_listing_session_closed(
                     lease_coordinator, session_id, MCP_TOOL_LISTING_CURSOR_TTL_SECONDS

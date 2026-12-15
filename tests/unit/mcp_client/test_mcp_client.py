@@ -6136,8 +6136,10 @@ async def test_finalize_cancellation_during_lease_release_rearms_retained_timer(
 
 
 @pytest.mark.asyncio
-async def test_finalize_cancellation_during_delete_does_not_reinsert_closed_session(
+@pytest.mark.parametrize("status", (204, 503))
+async def test_finalize_cancellation_during_delete_preserves_retry_decision(
     monkeypatch: pytest.MonkeyPatch,
+    status: int,
 ) -> None:
     from litellm.mcp_client.client import _ToolListingSessionTracker
 
@@ -6154,7 +6156,7 @@ async def test_finalize_cancellation_during_delete_does_not_reinsert_closed_sess
             delete_started.set()
             await allow_delete.wait()
             deleted_ids.append(request.headers.get("mcp-session-id"))
-            return httpx2.Response(204)
+            return httpx2.Response(status)
         return httpx2.Response(200)
 
     client: Final = MCPClient(server_url=server_url)
@@ -6174,6 +6176,10 @@ async def test_finalize_cancellation_during_delete_does_not_reinsert_closed_sess
             await task
 
     assert deleted_ids == ["sess-delete-cancelled"]
+    if status == 503:
+        retry: Final = isolated_tracker._entries[session_key].timer
+        assert retry is not None and not retry.cancelled()
+        isolated_tracker.discard(session_key)
     assert session_key not in isolated_tracker._entries
     assert isolated_tracker.try_retain(
         (server_url, "sess-next"), ("owner-a", server_url), 60.0, lambda: asyncio.sleep(0)
@@ -6901,3 +6907,59 @@ async def test_overflow_reattach_explicit_release_fires_cleanup_immediately(
     expected_auth: Final = " ".join(("Bearer", refreshed_val))
     assert deleted == [("overflow-release-sess", expected_auth)]
     isolated_tracker.discard((server_url, "filler"))
+
+
+@pytest.mark.asyncio
+async def test_listing_cleanup_rechecks_activity_at_delete_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = "https://example.com/mcp"
+    session: Final = ToolListingSession("sid", "2025-11-25")
+    key: Final = (url, "sid")
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    deletes: Final[list[bool]] = []  # mutable-ok: observe activity at DELETE
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        deletes.append(tracker.is_active(key))
+        return httpx2.Response(204)
+
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+    async with httpx2.AsyncClient() as http_client:
+        await asyncio.gather(
+            client._terminate_listing_session({}, session.headers, None, "sid"),
+            client._pause_listing_session_expiration(http_client, session),
+        )
+    assert tracker.is_active(key)
+    assert deletes == []
+    tracker.release_active(key)
+    await client._terminate_listing_session({}, session.headers, None, "sid")
+    assert deletes == [False]
+
+
+@pytest.mark.asyncio
+async def test_listing_closing_session_rejects_new_page_until_delete_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = "https://example.com/mcp"
+    session: Final = ToolListingSession("sid", "2025-11-25")
+    key: Final = (url, "sid")
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    started: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        started.set()
+        await finish.wait()
+        return httpx2.Response(204)
+
+    client: Final = MCPClient(server_url=url, upstream_transport=httpx2.MockTransport(respond))
+    cleanup: Final = asyncio.create_task(client._terminate_listing_session({}, session.headers, None, "sid"))
+    try:
+        await asyncio.wait_for(started.wait(), 2.0)
+        with pytest.raises(MCPError, match="closing"):
+            tracker.pause_expiration(key)
+        assert not tracker.is_active(key)
+    finally:
+        finish.set()
+        await cleanup
+    tracker.pause_expiration(key)
+    assert tracker.is_active(key)
+    tracker.release_active(key)
