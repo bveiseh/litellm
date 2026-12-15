@@ -1513,6 +1513,17 @@ class MCPClient:
             return 0.0
         return min(remaining, step) if step > 0 else remaining
 
+    async def _shorten_listing_session_lease(
+        self, coord: ToolListingSessionLeaseCoordinator, session_key: _SessionKey, delay_seconds: float
+    ) -> None:
+        try:
+            await asyncio.wait_for(coord.release_active(*session_key, "", delay_seconds), 1.0)
+        except Exception:  # noqa: BLE001  # fail-open: leave cursor-TTL expiry intact when Redis release fails
+            return
+        tracker: Final = listing_session_tracker()
+        if not tracker.is_active(session_key):
+            tracker.expire_in(session_key, delay_seconds)
+
     async def _reject_listing_session(
         self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, retry_delete: Callable[[], None]
     ) -> MCPError | None:
@@ -1577,9 +1588,16 @@ class MCPClient:
             finally:
                 release_active()
             if admitted or reattach:
-                if owned:
-                    listing_session.set_release_retained(partial(tracker.expire_in, session_key))
                 await self._release_listing_session_lease(listing_session, delay)
+                coord: Final = None if listing_session.reattaching else listing_session.lease_coordinator
+                if owned:
+                    listing_session.set_release_retained(
+                        partial(tracker.expire_in, session_key)
+                        if coord is None
+                        else lambda d, c=coord: tracker.spawn_cleanup(
+                            partial(self._shorten_listing_session_lease, c, session_key, d)
+                        )
+                    )
                 return None
             return await self._reject_listing_session(http_client, listing_session, retry_delete)
         release_active()
