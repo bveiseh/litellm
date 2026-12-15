@@ -2238,28 +2238,28 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
             assert numkeys == 1
             key: Final = keys_and_args[0]
             cutoff: Final = float(keys_and_args[1])
+            bucket: Final = self.zsets.setdefault(key, {})
             if script == catalog._HOLD_ACTIVE_LUA:
                 await self.zremrangebyscore(key, 0, cutoff)
-                self.zsets.setdefault(key, {})[keys_and_args[3]] = float(keys_and_args[2])
-            elif script == catalog._RELEASE_ACTIVE_LUA:
-                bucket: Final = self.zsets.setdefault(key, {})
-                contended: Final = "contended" in bucket
-                await self.zremrangebyscore(key, "-inf", cutoff)
-                bucket.pop(keys_and_args[5], None)
-                bucket.pop("idle", None)
-                if bucket:
-                    bucket["contended"] = -1.0
-                elif not contended:
-                    bucket[keys_and_args[4]] = -1.0
-                if float(keys_and_args[2]) > 0:
-                    bucket["idle"] = float(keys_and_args[3])
-            elif script == catalog._SHORTEN_IDLE_LUA:
-                holds: Final = self.zsets.get(key, {})
-                if "idle" in holds and holds.get(keys_and_args[3]) == -1.0:
-                    holds["idle"] = min(holds["idle"], float(keys_and_args[2]))
-                await self.zremrangebyscore(key, 0, cutoff)
+                if not any(member.startswith("active:") for member in bucket):
+                    await self.zremrangebyscore(key, "-inf", 0)
+                bucket[keys_and_args[3]] = float(keys_and_args[2])
             else:
-                raise AssertionError(f"Unexpected Lua script: {script}")
+                if script == catalog._RELEASE_ACTIVE_LUA:
+                    bucket.pop(keys_and_args[5], None)
+                    if float(keys_and_args[2]) > 0:
+                        bucket[keys_and_args[4]] = -float(keys_and_args[3])
+                elif script == catalog._SHORTEN_IDLE_LUA:
+                    if keys_and_args[3] not in bucket:
+                        return 0
+                    bucket[keys_and_args[3]] = max(bucket[keys_and_args[3]], -float(keys_and_args[2]))
+                else:
+                    raise AssertionError(f"Unexpected Lua script: {script}")
+                await self.zremrangebyscore(key, -cutoff, cutoff)
+                bucket.pop("idle", None)
+                latest: Final = -min(bucket.values(), default=0.0)
+                if latest > cutoff:
+                    bucket["idle"] = latest
             top: Final = await self.zrevrange(key, 0, 0, withscores=True)
             if not top or top[0][1] - cutoff <= 0:
                 self.zsets.pop(key, None)
@@ -2306,6 +2306,15 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
     assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(2.0)
     now[0] += 2.1
     assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
+
+    await coordinator.hold_active(url, sid, "original", 65.0)
+    await coordinator.hold_active(url, sid, "retry", 65.0)
+    await coordinator.release_active(url, sid, "retry", 600.0)
+    await coordinator.release_active(url, sid, "original", 600.0)
+    await coordinator.shorten_idle(url, sid, "original", 30.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(600.0)
+    await coordinator.shorten_idle(url, sid, "retry", 30.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(30.0)
 
     await coordinator.hold_active(url, sid, "page-1", 65.0)
     await coordinator.release_active(url, sid, "page-1", 600.0)

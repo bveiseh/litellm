@@ -1139,30 +1139,33 @@ _LEASE_TTL_TAIL_LUA: Final = (
     "return redis.call('EXPIRE', KEYS[1], math.max(1, math.floor(remaining) + 6))\n"
 )
 
+# Negative scores track each overlapping response's deadline. Older workers read just the shared idle maximum.
 _HOLD_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
     "redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now)\n"
+    "local idle = redis.call('ZSCORE', KEYS[1], 'idle') and 1 or 0\n"
+    "if redis.call('ZCOUNT', KEYS[1], 0, '+inf') == idle then redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', 0) end\n"
     "redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3])\n" + _LEASE_TTL_TAIL_LUA
 )
 
-# All versions replace the same idle deadline. A negative score records its owner without extending the lease.
+_IDLE_MAX_LUA: Final = (
+    "redis.call('ZREMRANGEBYSCORE', KEYS[1], -now, now)\n"
+    "local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')\n"
+    "if first[2] and -tonumber(first[2]) > now then redis.call('ZADD', KEYS[1], -tonumber(first[2]), 'idle')"
+    " else redis.call('ZREM', KEYS[1], 'idle') end\n" + _LEASE_TTL_TAIL_LUA
+)
+
 _RELEASE_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
-    "local contended = redis.call('ZSCORE', KEYS[1], 'contended')\n"
-    "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)\n"
-    "redis.call('ZREM', KEYS[1], ARGV[5], 'idle')\n"
-    "if redis.call('ZCARD', KEYS[1]) > 0 then redis.call('ZADD', KEYS[1], -1, 'contended')\n"
-    "elseif not contended then redis.call('ZADD', KEYS[1], -1, ARGV[4]) end\n"
-    "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), 'idle') end\n" + _LEASE_TTL_TAIL_LUA
+    "redis.call('ZREM', KEYS[1], ARGV[5])\n"
+    "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], -tonumber(ARGV[3]), ARGV[4]) end\n" + _IDLE_MAX_LUA
 )
 
 _SHORTEN_IDLE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
-    "local idle = redis.call('ZSCORE', KEYS[1], 'idle')\n"
-    "if idle and redis.call('ZSCORE', KEYS[1], ARGV[3]) == '-1' then\n"
-    "  redis.call('ZADD', KEYS[1], math.min(tonumber(idle), tonumber(ARGV[2])), 'idle')\n"
-    "end\n"
-    "redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, now)\n" + _LEASE_TTL_TAIL_LUA
+    "local score = redis.call('ZSCORE', KEYS[1], ARGV[3])\n"
+    "if not score then return 0 end\n"
+    "redis.call('ZADD', KEYS[1], math.max(tonumber(score), -tonumber(ARGV[2])), ARGV[3])\n" + _IDLE_MAX_LUA
 )
 
 
